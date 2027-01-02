@@ -12,6 +12,7 @@ use crate::server::error::{router_grpc_status, ApiError};
 use crate::server::header_utils::should_forward_request_header;
 use crate::server::metrics::MediaCounts;
 use crate::server::spans::attr;
+use crate::state::kv_events::CacheNamespace;
 use crate::workers::Worker;
 use axum::http::{HeaderMap, StatusCode};
 use futures::stream::{BoxStream, StreamExt, TryStreamExt};
@@ -73,6 +74,61 @@ pub struct RoutingView<'a> {
     pub rid: Option<&'a str>,
     /// Media items the request carries, for the access log.
     pub media: MediaCounts,
+    /// The engine KV namespace the prompt is cached under.
+    pub cache_namespace: CacheNamespace,
+}
+
+/// A namespace field's value; `Err` when a per-prompt list names several.
+/// A uniform list counts as its one value, matching HTTP `/generate`.
+fn uniform_namespace_field<T: PartialEq>(
+    items: &[T],
+    as_str: impl Fn(&T) -> Option<&str>,
+) -> Result<Option<String>, ()> {
+    if items.windows(2).any(|pair| pair[0] != pair[1]) {
+        return Err(());
+    }
+    Ok(items
+        .first()
+        .and_then(as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned))
+}
+
+fn string_namespace_field(input: Option<&proto::StringOrList>) -> Result<Option<String>, ()> {
+    let items = match input.and_then(|input| input.value.as_ref()) {
+        Some(string_or_list::Value::One(value)) => std::slice::from_ref(value),
+        Some(string_or_list::Value::Many(list)) => list.items.as_slice(),
+        None => &[],
+    };
+    uniform_namespace_field(items, |value| Some(value.as_str()))
+}
+
+fn optional_string_namespace_field(
+    input: Option<&proto::OptionalStringOrList>,
+) -> Result<Option<String>, ()> {
+    let items = match input.and_then(|input| input.value.as_ref()) {
+        Some(optional_string_or_list::Value::One(value)) => std::slice::from_ref(value),
+        Some(optional_string_or_list::Value::Many(list)) => list.items.as_slice(),
+        None => &[],
+    };
+    uniform_namespace_field(items, |value| value.value.as_deref())
+}
+
+fn generate_cache_namespace(request: &proto::GenerateRequest) -> CacheNamespace {
+    match (
+        string_namespace_field(request.cache_salt.as_ref()),
+        optional_string_namespace_field(request.lora_path.as_ref()),
+    ) {
+        (Ok(cache_salt), Ok(lora_name)) => CacheNamespace {
+            cache_salt,
+            lora_name,
+            ambiguous: false,
+        },
+        _ => CacheNamespace {
+            ambiguous: true,
+            ..CacheNamespace::default()
+        },
+    }
 }
 
 fn media_count(input: Option<&proto::MediaInput>) -> u32 {
@@ -150,6 +206,7 @@ impl<'a> TryFrom<&'a proto::GenerateRequest> for RoutingView<'a> {
                 videos: media_count(request.video_data.as_ref()),
                 audios: media_count(request.audio_data.as_ref()),
             },
+            cache_namespace: generate_cache_namespace(request),
         })
     }
 }
@@ -608,6 +665,48 @@ mod tests {
             }
         );
         assert_eq!(media_count(None), 0);
+    }
+
+    #[test]
+    fn generate_view_extracts_cache_namespace() {
+        let ns = |body: serde_json::Value| {
+            let request: proto::GenerateRequest = serde_json::from_value(body).unwrap();
+            let ns = RoutingView::try_from(&request).unwrap().cache_namespace;
+            (ns.cache_salt, ns.lora_name, ns.ambiguous)
+        };
+        let some = |s: &str| Some(s.to_owned());
+
+        assert_eq!(ns(serde_json::json!({"text": "hi"})), (None, None, false));
+        assert_eq!(
+            ns(serde_json::json!({"text": "hi", "cache_salt": "t", "lora_path": "a"})),
+            (some("t"), some("a"), false)
+        );
+        // Empty values and empty lists mean no namespace; uniform lists keep their value.
+        assert_eq!(
+            ns(serde_json::json!({"text": "hi", "cache_salt": "", "lora_path": ""})),
+            (None, None, false)
+        );
+        assert_eq!(
+            ns(serde_json::json!({"text": "hi", "cache_salt": [], "lora_path": []})),
+            (None, None, false)
+        );
+        assert_eq!(
+            ns(serde_json::json!({"text": "hi", "lora_path": [null, null]})),
+            (None, None, false)
+        );
+        assert_eq!(
+            ns(serde_json::json!({"text": "hi", "cache_salt": ["t"], "lora_path": ["a", "a"]})),
+            (some("t"), some("a"), false)
+        );
+        // Mixed per-prompt lists mark the namespace ambiguous so no single block matches.
+        assert_eq!(
+            ns(serde_json::json!({"text": "hi", "cache_salt": ["t1", "t2"]})),
+            (None, None, true)
+        );
+        assert_eq!(
+            ns(serde_json::json!({"text": "hi", "cache_salt": "t", "lora_path": ["a", null]})),
+            (None, None, true)
+        );
     }
 
     #[test]

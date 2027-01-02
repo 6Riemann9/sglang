@@ -733,7 +733,7 @@ impl Preprocessor {
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
-            cache_namespace: CacheNamespace::default(),
+            cache_namespace: view.cache_namespace.clone(),
             sampling_defaults,
         })
     }
@@ -2174,6 +2174,7 @@ mod tests {
             stream: false,
             rid: None,
             media: MediaCounts::default(),
+            cache_namespace: CacheNamespace::default(),
         };
         let model = ModelId("stub-model".into());
         let r = ctx.typed(model, &view).unwrap();

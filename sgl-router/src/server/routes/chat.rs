@@ -1337,4 +1337,346 @@ mod tests {
             "timer task waited {ticked_after:?} while prepare took {took:?}"
         );
     }
+
+    /// Native gRPC `Generate` must derive `CacheNamespace` from `cache_salt`
+    /// and `lora_path` so salted and LoRA requests hit their own KV blocks and
+    /// never pollute the unsalted base namespace's pending prefixes.
+    #[tokio::test]
+    async fn grpc_generate_routes_by_cache_salt_and_lora_namespace() {
+        use crate::config::{AffinityConfig, CacheAwareConfig, CachePrefixProvider, PolicyKind};
+        use crate::policies::factory::build_registry;
+        use crate::state::kv_events::{
+            BlockSizeOracle, BlockStored, CacheNamespace, HashTree, KvWorkerId,
+            RadixTreePrefixProvider,
+        };
+        use futures::future::BoxFuture;
+        use futures::stream::{self, StreamExt};
+        use sglang_api_types::api::v1::sglang_service_client::SglangServiceClient;
+        use sglang_api_types::api::v1::{
+            self as proto, generate_stream_item, optional_string_or_list, string_or_list,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::TcpListenerStream;
+        use tonic::body::Body as GrpcBody;
+        use tonic::server::{Grpc, NamedService, ServerStreamingService};
+        use tonic::Status;
+        use tonic_prost::ProstCodec;
+
+        #[derive(Clone)]
+        struct CountingGenerateEngine(Arc<AtomicUsize>);
+
+        impl NamedService for CountingGenerateEngine {
+            const NAME: &'static str = "sglang.api.v1.SglangService";
+        }
+
+        impl ServerStreamingService<GenerateRequest> for CountingGenerateEngine {
+            type Response = proto::GenerateStreamItem;
+            type ResponseStream = crate::proxy::grpc::Replies;
+            type Future =
+                futures::future::Ready<Result<tonic::Response<Self::ResponseStream>, Status>>;
+
+            fn call(&mut self, _: tonic::Request<GenerateRequest>) -> Self::Future {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let frame = proto::GenerateStreamItem {
+                    item: Some(generate_stream_item::Item::Frame(proto::GenerateResponse {
+                        text: "ok".into(),
+                        meta_info: Some(proto::GenerateMetaInfo {
+                            finish_reason: Some(proto::FinishReason::stop(None)),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                };
+                futures::future::ready(Ok(tonic::Response::new(stream::iter([Ok(frame)]).boxed())))
+            }
+        }
+
+        impl tower::Service<axum::http::Request<GrpcBody>> for CountingGenerateEngine {
+            type Response = Response<GrpcBody>;
+            type Error = std::convert::Infallible;
+            type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: axum::http::Request<GrpcBody>) -> Self::Future {
+                let svc = self.clone();
+                Box::pin(async move {
+                    let codec = ProstCodec::<proto::GenerateStreamItem, GenerateRequest>::default();
+                    Ok(Grpc::new(codec).server_streaming(svc, req).await)
+                })
+            }
+        }
+
+        async fn spawn_grpc_worker() -> (String, u16, Arc<AtomicUsize>) {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tonic::transport::Server::builder()
+                .add_service(CountingGenerateEngine(Arc::clone(&hits)));
+            tokio::spawn(server.serve_with_incoming(TcpListenerStream::new(listener)));
+            (format!("http://127.0.0.1:{port}"), port, hits)
+        }
+
+        let (base_url, base_port, base_hits) = spawn_grpc_worker().await;
+        let (salted_url, salted_port, salted_hits) = spawn_grpc_worker().await;
+        let (lora_url, lora_port, lora_hits) = spawn_grpc_worker().await;
+        let (both_url, both_port, both_hits) = spawn_grpc_worker().await;
+
+        let mut ctx = AppContext::stub();
+        ctx.config.model.policy = PolicyKind::CacheAware;
+        ctx.config.model.cache_aware = Some(CacheAwareConfig {
+            prefix_provider: CachePrefixProvider::RadixTree,
+            ..Default::default()
+        });
+        ctx.config.model.affinity = Some(AffinityConfig {
+            cache_affinity_min_matched_tokens: Some(0),
+            cache_candidate_min_workers: 1,
+            cache_candidate_ratio: 1.0,
+            cache_candidate_max_workers: 1,
+            ..Default::default()
+        });
+
+        let ids: Vec<u32> = vec![10, 20, 30, 40];
+        let tree = Arc::new(HashTree::new());
+        tree.pending().enable(Duration::from_secs(60));
+        for (idx, (url, salt, lora)) in [
+            (&base_url, None, None),
+            (&salted_url, Some("tenant-a"), None),
+            (&lora_url, None, Some("adapter-a")),
+            (&both_url, Some("tenant-a"), Some("adapter-a")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ns = CacheNamespace {
+                cache_salt: salt.map(str::to_owned),
+                lora_name: lora.map(str::to_owned),
+                ambiguous: false,
+            };
+            let block_hashes = if lora.is_some() {
+                (0..ids.len())
+                    .map(|i| ((idx + 1) as i64) * 1000 + i as i64)
+                    .collect()
+            } else {
+                ns.block_hashes(&ids, 1, false)
+            };
+            tree.store_event(
+                &KvWorkerId::new(url.clone(), 0),
+                &BlockStored {
+                    block_hashes,
+                    parent_block_hash: None,
+                    token_ids: ids.clone(),
+                    block_size: 1,
+                    lora_id: None,
+                    lora_name: lora.map(str::to_owned),
+                    cache_salt: salt.map(str::to_owned),
+                    is_bigram: false,
+                    medium: Some("GPU".into()),
+                },
+            );
+        }
+
+        let workers = [
+            (&base_url, base_port, &base_hits),
+            (&salted_url, salted_port, &salted_hits),
+            (&lora_url, lora_port, &lora_hits),
+            (&both_url, both_port, &both_hits),
+        ];
+        for (url, port, _) in workers {
+            ctx.registry
+                .add_with_cb(
+                    crate::discovery::WorkerSpec {
+                        id: WorkerId(url.clone()),
+                        url: url.clone(),
+                        mode: WorkerMode::Plain,
+                        model_ids: vec![ModelId("stub-model".into())],
+                        ..Default::default()
+                    },
+                    None,
+                    crate::workers::EngineProfile {
+                        grpc_port: Some(port),
+                        ..crate::workers::WireProtocol::default().into()
+                    },
+                )
+                .unwrap();
+        }
+        let oracle = BlockSizeOracle::new();
+        oracle.try_set(1).unwrap();
+        ctx.policies =
+            Arc::new(build_registry(&ctx.config, Arc::clone(&tree), Arc::clone(&oracle)).unwrap());
+        ctx.radix_tree_prefix_provider = Some(RadixTreePrefixProvider::new(
+            Arc::clone(&tree),
+            Arc::clone(&oracle),
+        ));
+        ctx.block_size_oracle = oracle;
+
+        let regs: Vec<_> = workers
+            .iter()
+            .map(|(url, _, _)| ctx.registry.get(&WorkerId((*url).clone())).unwrap())
+            .collect();
+        let router_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        tokio::spawn(crate::server::grpc::serve(
+            router_listener,
+            Arc::new(ctx),
+            std::future::pending(),
+        ));
+        let mut client = SglangServiceClient::connect(format!("http://{router_addr}"))
+            .await
+            .unwrap();
+
+        let make_req = |tok_ids: &[u32],
+                        salt: Option<proto::StringOrList>,
+                        lora: Option<proto::OptionalStringOrList>| {
+            GenerateRequest {
+                input_ids: Some(TokenIdsOrList {
+                    value: Some(token_ids_or_list::Value::One(TokenIds {
+                        ids: tok_ids.iter().copied().map(i64::from).collect(),
+                    })),
+                }),
+                cache_salt: salt,
+                lora_path: lora,
+                ..Default::default()
+            }
+        };
+        let salt_one = |s: &str| {
+            Some(proto::StringOrList {
+                value: Some(string_or_list::Value::One(s.into())),
+            })
+        };
+        let lora_one = |s: &str| {
+            Some(proto::OptionalStringOrList {
+                value: Some(optional_string_or_list::Value::One(proto::OptionalString {
+                    value: Some(s.into()),
+                })),
+            })
+        };
+        let lora_many = |items: &[Option<&str>]| {
+            Some(proto::OptionalStringOrList {
+                value: Some(optional_string_or_list::Value::Many(
+                    proto::OptionalStringList {
+                        items: items
+                            .iter()
+                            .map(|v| proto::OptionalString {
+                                value: v.map(str::to_owned),
+                            })
+                            .collect(),
+                    },
+                )),
+            })
+        };
+
+        for (label, req, expected_idx) in [
+            ("base", make_req(&ids, None, None), 0usize),
+            ("salted", make_req(&ids, salt_one("tenant-a"), None), 1usize),
+            (
+                "lora scalar",
+                make_req(&ids, None, lora_one("adapter-a")),
+                2usize,
+            ),
+            (
+                "lora uniform list",
+                make_req(&ids, None, lora_many(&[Some("adapter-a")])),
+                2usize,
+            ),
+            (
+                "salted + lora",
+                make_req(&ids, salt_one("tenant-a"), lora_one("adapter-a")),
+                3usize,
+            ),
+        ] {
+            for (i, (_, _, hits)) in workers.iter().enumerate() {
+                hits.store(0, Ordering::Relaxed);
+                // Bias PowerOfTwo miss fallback away from the expected worker
+                // so a cache miss fails deterministically.
+                regs[i]
+                    .active_requests
+                    .store(usize::from(i == expected_idx), Ordering::Relaxed);
+            }
+            let replies: Vec<_> = client
+                .generate(req)
+                .await
+                .unwrap()
+                .into_inner()
+                .collect()
+                .await;
+            assert_eq!(replies.len(), 1, "{label}");
+            let got: Vec<usize> = workers
+                .iter()
+                .map(|(_, _, hits)| hits.load(Ordering::Relaxed))
+                .collect();
+            let mut want = vec![0usize; workers.len()];
+            want[expected_idx] = 1;
+            assert_eq!(got, want, "expected cache hit for {label}");
+        }
+
+        // Cross-tenant & ambiguity isolation: neither an unseen salt nor a mixed
+        // per-prompt lora_path may match `base`'s cached blocks (`regs[0] = 1`
+        // guarantees PowerOfTwo miss fallback never selects worker 0).
+        for (label, req) in [
+            ("unseen salt", make_req(&ids, salt_one("tenant-b"), None)),
+            (
+                "ambiguous lora list",
+                make_req(
+                    &ids,
+                    None,
+                    lora_many(&[Some("adapter-a"), Some("adapter-b")]),
+                ),
+            ),
+        ] {
+            for (i, (_, _, hits)) in workers.iter().enumerate() {
+                hits.store(0, Ordering::Relaxed);
+                regs[i]
+                    .active_requests
+                    .store(usize::from(i == 0), Ordering::Relaxed);
+            }
+            let replies: Vec<_> = client
+                .generate(req)
+                .await
+                .unwrap()
+                .into_inner()
+                .collect()
+                .await;
+            assert_eq!(replies.len(), 1, "{label}");
+            assert_eq!(
+                base_hits.load(Ordering::Relaxed),
+                0,
+                "{label} must not hit unsalted base cache"
+            );
+        }
+
+        // Pending prefix isolation: a cold salted request must stake pending
+        // prefixes under its own salt namespace, never the unsalted base one.
+        let cold_ids: Vec<u32> = vec![91, 92, 93, 94];
+        let replies: Vec<_> = client
+            .generate(make_req(&cold_ids, salt_one("tenant-b"), None))
+            .await
+            .unwrap()
+            .into_inner()
+            .collect()
+            .await;
+        assert_eq!(replies.len(), 1);
+        assert!(
+            tree.pending()
+                .depths(&CacheNamespace::NONE.block_hashes(&cold_ids, 1, false))
+                .is_empty(),
+            "salted gRPC request must not stake pending prefix in unsalted base namespace"
+        );
+        let tenant_b = CacheNamespace {
+            cache_salt: Some("tenant-b".into()),
+            lora_name: None,
+            ambiguous: false,
+        };
+        assert!(
+            !tree
+                .pending()
+                .depths(&tenant_b.block_hashes(&cold_ids, 1, false))
+                .is_empty(),
+            "salted gRPC request must stake pending prefix under its own salt namespace"
+        );
+    }
 }
